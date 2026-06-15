@@ -498,7 +498,13 @@ install_haproxy() {
 		exit 1
 	fi
 
-	echo "$ACCELERATE_PORT" > "${HAPROXY_LKL_DIR}/etc/port-rules"
+	{
+		echo "# You can config HAproxy-lkl ports in this file."
+		echo "# Eg. 8800 or 8800-8810"
+		echo "# It is the port(s) you want accelerate."
+		echo "# One port(port range) per line."
+		echo "$ACCELERATE_PORT"
+	} > "${HAPROXY_LKL_DIR}/etc/port-rules"
 }
 
 install_lkl_lib() {
@@ -551,17 +557,41 @@ set_config() {
 			[ "$port" -ge "1" -a "$port" -le "65535" ]
 	}
 
+	# Validate a port rule: single port (N) or range (N-M)
+	validate_port_rule() {
+		local rule="$1"
+		local start_port end_port
+		case "$rule" in
+			*-*-*)
+				# Too many dashes
+				return 1
+				;;
+			*-*)
+				start_port=$(echo "$rule" | cut -d '-' -f1)
+				end_port=$(echo "$rule" | cut -d '-' -f2)
+				[ -z "$start_port" ] || [ -z "$end_port" ] && return 1
+				is_port "$start_port" && is_port "$end_port" && \
+					[ "$start_port" -le "$end_port" ]
+				return $?
+				;;
+			*)
+				is_port "$rule"
+				return $?
+				;;
+		esac
+	}
+
 	local input=
 
-	if [ -z "$ACCELERATE_PORT" ] || ! is_port "$ACCELERATE_PORT"; then
+	if [ -z "$ACCELERATE_PORT" ] || ! validate_port_rule "$ACCELERATE_PORT"; then
 		while :
 		do
-			read -p "请输入需要加速的端口 [1~65535]: " input
+			read -p "请输入需要加速的端口 [1~65535, 支持范围如 8080-8090]: " input
 			echo
-			if [ -n "$input" ] && is_port $input; then
+			if [ -n "$input" ] && validate_port_rule "$input"; then
 					ACCELERATE_PORT="$input"
 			else
-				echo "输入有误, 请输入 1~65535 之间的数字!"
+				echo "输入有误, 请输入 1~65535 之间的端口号, 或端口范围(如 8080-8090), 起始端口不能大于结束端口!"
 				continue
 			fi
 			break
@@ -578,6 +608,13 @@ set_config() {
 }
 
 is_running() {
+	# For range rules like "8080-8090", use the first port for the check
+	local check_port
+	case "$ACCELERATE_PORT" in
+		*-*) check_port=$(echo "$ACCELERATE_PORT" | cut -d '-' -f1) ;;
+		*)   check_port="$ACCELERATE_PORT" ;;
+	esac
+
 	(
 		set -x
 		sleep 3
@@ -585,7 +622,7 @@ is_running() {
 		# ping may not work with IPv4 under OpenVZ on CentOS 7
 
 		# ping -q -c3 10.0.0.2 2>/dev/null
-		timeout 2 bash -c "</dev/tcp/10.0.0.2/${ACCELERATE_PORT}" 2>/dev/null
+		timeout 2 bash -c "</dev/tcp/10.0.0.2/${check_port}" 2>/dev/null
 	)
 	return $?
 }

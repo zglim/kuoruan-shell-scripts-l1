@@ -149,10 +149,11 @@ generate_config() {
 		    ${port_rules_file}
 		Please check.
 		EOF
-		exit 1
+		return 1
 	fi
 
-	local port_rule_lines="$(grep -v '^#' ${port_rules_file} | \
+	local port_rule_lines
+	port_rule_lines="$(grep -v '^[[:space:]]*#' "$port_rules_file" | \
 		sed 's/[[:space:]]//g' | sed '/^$/d' 2>/dev/null)"
 
 	if [ -z "$port_rule_lines" ]; then
@@ -161,9 +162,156 @@ generate_config() {
 		    ${port_rules_file}
 		Please check.
 		EOF
-		exit 1
+		return 1
 	fi
 
+	# --- Phase 1: validate all rules before generating anything ---
+	local errors=""
+	local rule_count=0
+	local line_num=0
+
+	# Check whether two ranges [s1,e1] and [s2,e2] overlap
+	ranges_overlap() {
+		[ "$1" -le "$4" ] && [ "$3" -le "$2" ]
+	}
+
+	# Validate a single port number (integer in 1..65535)
+	is_valid_port() {
+		local p="$1"
+		[ -z "$p" ] && return 1
+		# Must be all digits
+		case "$p" in
+			*[!0-9]*) return 1 ;;
+			'') return 1 ;;
+		esac
+		# Strip leading zeros for numeric comparison
+		local stripped
+		stripped=$(echo "$p" | sed 's/^0*\([0-9]\)/\1/')
+		[ "$stripped" -ge 1 ] 2>/dev/null && [ "$stripped" -le 65535 ] 2>/dev/null
+	}
+
+	for line in $port_rule_lines; do
+		line_num=$((line_num + 1))
+
+		# --- format check: must be N or N-M ---
+		local start_port end_port
+		case "$line" in
+			*-*-*-*)
+				errors="${errors}  Line ${line_num}: '${line}' - invalid format, too many dashes\n"
+				continue
+				;;
+			*-*-*)
+				# Possible range N-M, but also catch leading/trailing dashes like -80 or 80-
+				start_port=$(echo "$line" | cut -d '-' -f1)
+				end_port=$(echo "$line" | cut -d '-' -f2)
+				if [ -z "$start_port" ] || [ -z "$end_port" ]; then
+					errors="${errors}  Line ${line_num}: '${line}' - invalid range format (use N or N-M)\n"
+					continue
+				fi
+				;;
+			*-*)
+				# Exactly one dash
+				start_port=$(echo "$line" | cut -d '-' -f1)
+				end_port=$(echo "$line" | cut -d '-' -f2)
+				if [ -z "$start_port" ] || [ -z "$end_port" ]; then
+					errors="${errors}  Line ${line_num}: '${line}' - invalid range format (use N or N-M)\n"
+					continue
+				fi
+				;;
+			*)
+				# Single port
+				start_port="$line"
+				end_port=""
+				;;
+		esac
+
+		# --- validate port number(s) ---
+		if ! is_valid_port "$start_port"; then
+			errors="${errors}  Line ${line_num}: '${line}' - '${start_port}' is not a valid port number (must be 1-65535)\n"
+			continue
+		fi
+		# Normalize: strip leading zeros
+		start_port=$(echo "$start_port" | sed 's/^0*\([0-9]\)/\1/')
+
+		if [ -n "$end_port" ]; then
+			if ! is_valid_port "$end_port"; then
+				errors="${errors}  Line ${line_num}: '${line}' - '${end_port}' is not a valid port number (must be 1-65535)\n"
+				continue
+			fi
+			end_port=$(echo "$end_port" | sed 's/^0*\([0-9]\)/\1/')
+		else
+			end_port="$start_port"
+		fi
+
+		# --- reverse range check ---
+		if [ "$start_port" -gt "$end_port" ]; then
+			errors="${errors}  Line ${line_num}: '${line}' - reversed range (start ${start_port} > end ${end_port})\n"
+			continue
+		fi
+
+		# --- duplicate / overlap check against already accepted rules ---
+		local overlap_found=0
+		local j=1
+		while [ "$j" -le "$rule_count" ]; do
+			local existing
+			eval "existing=\$vrule_${j}"
+			local es ee
+			case "$existing" in
+				*-*)
+					es=$(echo "$existing" | cut -d '-' -f1)
+					ee=$(echo "$existing" | cut -d '-' -f2)
+					;;
+				*)
+					es="$existing"
+					ee="$existing"
+					;;
+			esac
+			if ranges_overlap "$start_port" "$end_port" "$es" "$ee"; then
+				if [ "$start_port" = "$end_port" ] && [ "$es" = "$ee" ] && [ "$start_port" = "$es" ]; then
+					errors="${errors}  Line ${line_num}: '${line}' - duplicate port ${start_port} (already in line with rule '${existing}')\n"
+				else
+					errors="${errors}  Line ${line_num}: '${line}' - overlaps with existing rule '${existing}'\n"
+				fi
+				overlap_found=1
+				break
+			fi
+			j=$((j + 1))
+		done
+
+		if [ "$overlap_found" -eq 1 ]; then
+			continue
+		fi
+
+		# --- rule accepted ---
+		rule_count=$((rule_count + 1))
+		if [ "$start_port" = "$end_port" ]; then
+			eval "vrule_${rule_count}=\"${start_port}\""
+		else
+			eval "vrule_${rule_count}=\"${start_port}-${end_port}\""
+		fi
+	done
+
+	# --- if any errors, report and bail out (do NOT touch any files) ---
+	if [ -n "$errors" ]; then
+		cat >&2 <<-EOF
+		Error: Port rules validation failed in:
+		    ${port_rules_file}
+
+		$(printf '%b' "$errors")
+		Please fix the rules above and try again.
+		EOF
+		return 1
+	fi
+
+	if [ "$rule_count" -eq 0 ]; then
+		cat >&2 <<-EOF
+		Error: No valid port rules found in:
+		    ${port_rules_file}
+		EOF
+		return 1
+	fi
+
+	# --- Phase 2: all rules valid — generate config and iptables rules ---
 	touch "$HAPROXY_CFG_FILE" 2>/dev/null
 
 	if [ ! -w "$HAPROXY_CFG_FILE" ]; then
@@ -173,7 +321,7 @@ generate_config() {
 		    ${HAPROXY_CFG_FILE}
 		Please check.
 		EOF
-		exit 1
+		return 1
 	fi
 
 	cat >"$HAPROXY_CFG_FILE" <<-EOF
@@ -192,69 +340,37 @@ generate_config() {
 	    server srv 10.0.0.1
 	EOF
 
-	local legal_rules=
 	local i=0
-
-	add_rule() {
-		local ports="$1"
-
-		legal_rules="$(printf "%s\n%s" "${legal_rules}" "${ports}")"
-		i=`expr $i + 1`
-
+	local legal_rules=""
+	while [ "$i" -lt "$rule_count" ]; do
+		i=$((i + 1))
+		local rule
+		eval "rule=\$vrule_${i}"
+		legal_rules="${legal_rules}${rule}
+"
 		cat >>"$HAPROXY_CFG_FILE" <<-EOF
 		frontend proxy-${i}
-		    bind 10.0.0.2:${ports}
+		    bind 10.0.0.2:${rule}
 		    default_backend local
 		EOF
 
 		iptables -t nat -A ${LKL_IN_CHAIN_NAME} -p tcp \
-			--dport "$(echo "$ports" | tr '-' ':')" -j DNAT \
+			--dport "$(echo "$rule" | tr '-' ':')" -j DNAT \
 			--to-destination 10.0.0.2 2>/dev/null
-	}
-
-	is_port() {
-		local port=$1
-
-		`expr $port + 1 >/dev/null 2>&1` && \
-		[ "$port" -ge "1" -a "$port" -le "65535" ]
-		return $?
-	}
-
-	local start_port=
-	local end_port=
-	for line in $port_rule_lines; do
-		start_port="$(echo $line | cut -d '-' -f1)"
-		end_port="$(echo $line | cut -d '-' -f2)"
-
-		if [ -n "$start_port" -a -n "$end_port" ]; then
-			if ( is_port "$start_port" && is_port "$end_port" ); then
-				add_rule "$line"
-			fi
-		elif [ -n "$start_port" ]; then
-			if is_port "$start_port"; then
-				add_rule "$start_port"
-			fi
-		fi
 	done
 
-	if [ "$i" = "0" ]; then
-		cat >&2 <<-EOF
-		Error: Port rules file format error
-		Please check ${port_rules_file}
-		EOF
-
-		exit 1
-	fi
-
+	# Only rewrite port-rules when everything succeeded
 	if [ -w "$port_rules_file" ]; then
-		cat >"$port_rules_file" <<-EOF
-		# You can config HAproxy-lkl ports in this file.
-		# Eg. 8800 or 8800-8810
-		# It is the port(s) you want accelerate.
-		# One port(port range) per line.
-		${legal_rules}
-		EOF
+		{
+			echo "# You can config HAproxy-lkl ports in this file."
+			echo "# Eg. 8800 or 8800-8810"
+			echo "# It is the port(s) you want accelerate."
+			echo "# One port(port range) per line."
+			printf '%s' "$legal_rules"
+		} > "$port_rules_file"
 	fi
+
+	return 0
 }
 
 start_haproxy_lkl() {
@@ -303,7 +419,7 @@ start_haproxy_lkl() {
 do_start() {
 	pre_check
 	set_network
-	generate_config
+	generate_config || exit $?
 
 	local pid=
 	start_haproxy_lkl && pid=$! || RETVAL=$?
