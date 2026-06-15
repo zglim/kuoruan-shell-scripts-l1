@@ -114,6 +114,7 @@ usage() {
 	    show <id>        显示实例详细配置
 	    log <id>         显示实例日志
 	    del <id>         删除一个实例
+	    list             查看所有实例列表
 
 	注: 上述参数中的 <id> 可选, 代表的是实例的ID
 	    可使用 1, 2, 3 ... 分别对应实例 kcptun, kcptun2, kcptun3 ...
@@ -2894,6 +2895,124 @@ instance_log() {
 	fi
 }
 
+# 获取实例的 supervisor 运行状态
+get_supervisor_status() {
+	local inst_id="$1"
+	if ! command_exists supervisorctl; then
+		echo "N/A"
+		return
+	fi
+	local status_str=""
+	status_str="$(supervisorctl status "kcptun${inst_id}" 2>/dev/null || true)"
+	if [ -z "$status_str" ]; then
+		echo "NOT_FOUND"
+		return
+	fi
+	case "$status_str" in
+		*RUNNING*)
+			echo "RUNNING"
+			;;
+		*STOPPED*)
+			echo "STOPPED"
+			;;
+		*FATAL*)
+			echo "FATAL"
+			;;
+		*STARTING*)
+			echo "STARTING"
+			;;
+		*BACKOFF*)
+			echo "BACKOFF"
+			;;
+		*EXITED*)
+			echo "EXITED"
+			;;
+		*"No such process"*)
+			echo "NOT_FOUND"
+			;;
+		*)
+			echo "UNKNOWN"
+			;;
+	esac
+}
+
+# 查看所有实例列表
+instance_list() {
+	pre_ckeck
+
+	local conf_dir="/etc/supervisor/conf.d"
+	if [ ! -d "$conf_dir" ]; then
+		echo "未找到 supervisor 配置目录: ${conf_dir}"
+		return 1
+	fi
+
+	local files=""
+	files="$(ls -1 "$conf_dir" 2>/dev/null | grep -E '^kcptun[0-9]*\.conf$' | sort -t'n' -k1,1)"
+
+	if [ -z "$files" ]; then
+		echo "未找到任何 Kcptun 实例"
+		return 0
+	fi
+
+	local count=""
+	count="$(get_instance_count)"
+
+	echo "当前共有 ${count} 个 Kcptun 实例:"
+	echo ""
+	printf '%-4s %-12s %-18s %-24s %-10s\n' "ID" "INSTANCE" "LISTEN_PORT" "TARGET" "STATUS"
+	printf '%-4s %-12s %-18s %-24s %-10s\n' "----" "------------" "------------------" "------------------------" "----------"
+
+	echo "$files" | while read -r file; do
+		[ -z "$file" ] && continue
+
+		local id=""
+		id="$(echo "$file" | sed 's/^kcptun//;s/\.conf$//')"
+		local inst_name="kcptun${id}"
+
+		# 构建配置文件路径，复用 get_current_file 路径规则
+		local config_file="${KCPTUN_INSTALL_DIR}/server-config${id}.json"
+
+		local listen_port="-"
+		local target="-"
+		local status=""
+
+		if [ ! -s "$config_file" ]; then
+			listen_port="[配置缺失]"
+			target="-"
+		else
+			# 复用 install_jq + $JQ_BIN 解析，与 load_instance_config 同源
+			install_jq
+
+			local listen_val=""
+			local target_val=""
+			listen_val="$($JQ_BIN -r '.listen // empty' "$config_file" 2>/dev/null || true)"
+			target_val="$($JQ_BIN -r '.target // empty' "$config_file" 2>/dev/null || true)"
+
+			if [ -n "$listen_val" ]; then
+				listen_port="${listen_val##*:}"
+			else
+				listen_port="[配置损坏]"
+			fi
+
+			if [ -n "$target_val" ]; then
+				local t_port=""
+				local t_addr=""
+				t_port="${target_val##*:}"
+				t_addr="${target_val%:*}"
+				target="${t_addr}:${t_port}"
+			else
+				[ "$listen_port" != "[配置损坏]" ] && target="[配置损坏]"
+			fi
+		fi
+
+		status="$(get_supervisor_status "$id")"
+
+		printf '%-4s %-12s %-18s %-24s %-10s\n' "$id" "$inst_name" "$listen_port" "$target" "$status"
+	done
+
+	echo ""
+}
+
 # 重新配置实例
 instance_reconfig() {
 	pre_ckeck
@@ -3114,9 +3233,10 @@ installed_check() {
 			(7) 自定义版本安装
 			(8) 删除实例
 			(9) 完全卸载
-			(10) 退出脚本
+			(10) 查看实例列表
+			(11) 退出脚本
 			EOF
-			read -p "(默认: 1) 请选择 [1~10]: " sel
+			read -p "(默认: 1) 请选择 [1~11]: " sel
 			[ -z "$sel" ] && sel=1
 
 			case $sel in
@@ -3154,9 +3274,12 @@ installed_check() {
 					do_uninstall
 					;;
 				10)
+					instance_list
+					;;
+				11)
 					;;
 				*)
-					echo "输入有误, 请输入有效数字 1~10!"
+					echo "输入有误, 请输入有效数字 1~11!"
 					continue
 					;;
 			esac
@@ -3171,7 +3294,7 @@ case "$action" in
 	install|uninstall|update)
 		do_${action}
 		;;
-	add|reconfig|show|log|del)
+	add|reconfig|show|log|del|list)
 		instance_${action} "$2"
 		;;
 	manual)

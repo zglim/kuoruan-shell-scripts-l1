@@ -44,6 +44,7 @@ sh kcptun.sh
     show <id>        显示实例详细配置
     log <id>         显示实例日志
     del <id>         删除一个实例
+    list             查看所有实例列表
 
 注: 上述参数中的 <id> 可选, 代表的是实例的ID
     可使用 1, 2, 3 ... 分别对应实例 kcptun, kcptun2, kcptun3 ...
