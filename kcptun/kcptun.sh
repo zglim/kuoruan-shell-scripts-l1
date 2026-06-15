@@ -24,6 +24,7 @@ INIT_VERSION=3
 
 KCPTUN_INSTALL_DIR='/usr/local/kcptun'
 KCPTUN_LOG_DIR='/var/log/kcptun'
+SUPERVISOR_CONF_DIR='/etc/supervisor/conf.d'
 KCPTUN_RELEASES_URL='https://api.github.com/repos/xtaci/kcptun/releases'
 KCPTUN_LATEST_RELEASE_URL="${KCPTUN_RELEASES_URL}/latest"
 KCPTUN_TAGS_URL='https://github.com/xtaci/kcptun/tags'
@@ -110,6 +111,7 @@ usage() {
 	    manual           自定义 Kcptun 版本安装
 	    help             查看脚本使用说明
 	    add              添加一个实例, 多端口加速
+	    list             查看所有实例的摘要列表
 	    reconfig <id>    重新配置实例
 	    show <id>        显示实例详细配置
 	    log <id>         显示实例日志
@@ -505,15 +507,15 @@ get_current_file() {
 			printf '%s/snmplog%s.log' "$KCPTUN_LOG_DIR" "$current_instance_id"
 			;;
 		supervisor)
-			printf '/etc/supervisor/conf.d/kcptun%s.conf' "$current_instance_id"
+			printf '%s/kcptun%s.conf' "$SUPERVISOR_CONF_DIR" "$current_instance_id"
 			;;
 	esac
 }
 
 # 获取实例数量
 get_instance_count() {
-	if [ -d '/etc/supervisor/conf.d/' ]; then
-		ls -l '/etc/supervisor/conf.d/' | grep "^-" | awk '{print $9}' | grep -cP "^kcptun\d*\.conf$"
+	if [ -d "${SUPERVISOR_CONF_DIR}/" ]; then
+		ls -l "${SUPERVISOR_CONF_DIR}/" | grep "^-" | awk '{print $9}' | grep -cP "^kcptun\d*\.conf$"
 	else
 		echo "0"
 	fi
@@ -2281,7 +2283,7 @@ select_instance() {
 		EOF
 
 		local files=""
-		files=$(ls -lt '/etc/supervisor/conf.d/' | grep "^-" | awk '{print $9}' | grep "^kcptun[0-9]*\.conf$")
+		files=$(ls -lt "${SUPERVISOR_CONF_DIR}/" | grep "^-" | awk '{print $9}' | grep "^kcptun[0-9]*\.conf$")
 		local i=0
 		local array=""
 		local id=""
@@ -2328,9 +2330,9 @@ get_kcptun_server_file() {
 
 # 计算新实例的 ID
 get_new_instance_id() {
-	if [ -f "/etc/supervisor/conf.d/kcptun.conf" ]; then
+	if [ -f "${SUPERVISOR_CONF_DIR}/kcptun.conf" ]; then
 		local i=2
-		while [ -f "/etc/supervisor/conf.d/kcptun${i}.conf" ]
+		while [ -f "${SUPERVISOR_CONF_DIR}/kcptun${i}.conf" ]
 		do
 			i=$(expr $i + 1)
 		done
@@ -2828,6 +2830,99 @@ instance_del() {
 	EOF
 }
 
+# 显示所有实例列表
+instance_list() {
+	pre_ckeck
+
+	local instance_count
+	instance_count="$(get_instance_count)"
+
+	if [ "$instance_count" = "0" ]; then
+		echo "当前没有配置任何 Kcptun 实例。"
+		return 0
+	fi
+
+	cat >&1 <<-EOF
+	当前共有 ${instance_count} 个 Kcptun 实例:
+	EOF
+	echo ""
+
+	local files
+	files=$(ls "${SUPERVISOR_CONF_DIR}/" 2>/dev/null | grep -E "^kcptun[0-9]*\.conf$" | sort)
+
+	local saved_instance_id="$current_instance_id"
+
+	for file in $files; do
+		local id
+		id="$(echo "$file" | grep -oE "[0-9]+")"
+
+		current_instance_id="$id"
+		local instance_name="kcptun${id}"
+		local display_id="${id:-1}"
+
+		local config_file
+		config_file="$(get_current_file 'config')"
+
+		local l_port="N/A"
+		local target_display="N/A"
+		local config_ok="true"
+
+		if [ ! -f "$config_file" ]; then
+			config_ok="false"
+			l_port="[配置文件缺失]"
+			target_display=""
+		elif [ ! -s "$config_file" ]; then
+			config_ok="false"
+			l_port="[配置文件为空]"
+			target_display=""
+		else
+			local config_content
+			config_content="$(cat "$config_file" 2>/dev/null)"
+
+			local listen_val
+			listen_val="$(get_json_string "$config_content" '.listen')"
+			local target_val
+			target_val="$(get_json_string "$config_content" '.target')"
+
+			if [ -z "$listen_val" ] && [ -z "$target_val" ]; then
+				config_ok="false"
+				l_port="[配置文件损坏]"
+				target_display=""
+			else
+				if [ -n "$listen_val" ]; then
+					l_port="$(echo "$listen_val" | rev | cut -d ':' -f1 | rev)"
+				fi
+				if [ -n "$target_val" ]; then
+					local t_port
+					t_port="$(echo "$target_val" | rev | cut -d ':' -f1 | rev)"
+					local t_addr
+					t_addr="$(echo "$target_val" | sed "s/:${t_port}$//" | grep -oE '[0-9a-fA-F\.:]*')"
+					target_display="${t_addr}:${t_port}"
+				fi
+			fi
+		fi
+
+		# 获取 supervisor 运行状态
+		local run_status="未知"
+		if command_exists supervisorctl; then
+			local sup_status
+			sup_status="$(supervisorctl status "$instance_name" 2>/dev/null | awk '{print $2}')"
+			if [ -n "$sup_status" ]; then
+				run_status="$sup_status"
+			fi
+		fi
+
+		if [ "$config_ok" = "false" ]; then
+			echo "  #${display_id}  ${instance_name}    ${l_port}  状态: ${run_status}"
+		else
+			echo "  #${display_id}  ${instance_name}    端口: ${l_port}  目标: ${target_display}  状态: ${run_status}"
+		fi
+	done
+
+	current_instance_id="$saved_instance_id"
+	echo ""
+}
+
 # 显示实例信息
 instance_show() {
 	pre_ckeck
@@ -3109,14 +3204,15 @@ installed_check() {
 			(2) 重新配置
 			(3) 添加实例(多端口)
 			(4) 检查更新
-			(5) 查看配置
-			(6) 查看日志输出
-			(7) 自定义版本安装
-			(8) 删除实例
-			(9) 完全卸载
-			(10) 退出脚本
+			(5) 查看实例列表
+			(6) 查看配置
+			(7) 查看日志输出
+			(8) 自定义版本安装
+			(9) 删除实例
+			(10) 完全卸载
+			(11) 退出脚本
 			EOF
-			read -p "(默认: 1) 请选择 [1~10]: " sel
+			read -p "(默认: 1) 请选择 [1~11]: " sel
 			[ -z "$sel" ] && sel=1
 
 			case $sel in
@@ -3136,27 +3232,30 @@ installed_check() {
 					do_update
 					;;
 				5)
-					select_instance
-					instance_show
+					instance_list
 					;;
 				6)
 					select_instance
-					instance_log
+					instance_show
 					;;
 				7)
-					manual_install
+					select_instance
+					instance_log
 					;;
 				8)
+					manual_install
+					;;
+				9)
 					select_instance
 					instance_del
 					;;
-				9)
+				10)
 					do_uninstall
 					;;
-				10)
+				11)
 					;;
 				*)
-					echo "输入有误, 请输入有效数字 1~10!"
+					echo "输入有误, 请输入有效数字 1~11!"
 					continue
 					;;
 			esac
@@ -3171,7 +3270,7 @@ case "$action" in
 	install|uninstall|update)
 		do_${action}
 		;;
-	add|reconfig|show|log|del)
+	add|reconfig|show|log|del|list)
 		instance_${action} "$2"
 		;;
 	manual)

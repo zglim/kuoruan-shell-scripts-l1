@@ -40,6 +40,7 @@ sh kcptun.sh
     manual           自定义 Kcptun 版本安装
     help             查看脚本使用说明
     add              添加一个实例, 多端口加速
+    list             查看所有实例的摘要列表
     reconfig <id>    重新配置实例
     show <id>        显示实例详细配置
     log <id>         显示实例日志
