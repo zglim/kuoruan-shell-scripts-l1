@@ -176,6 +176,109 @@ generate_config() {
 		exit 1
 	fi
 
+	is_port() {
+		local port="$1"
+		case "$port" in
+			''|*[!0-9]*) return 1 ;;
+		esac
+		[ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null
+		return $?
+	}
+
+	# --- Phase 1: Parse and validate all rules ---
+	local validation_errors=""
+	local validated_ranges=""
+	local line_num=0
+
+	ranges_overlap() {
+		local new_start="$1"
+		local new_end="$2"
+		local existing="$3"
+
+		local old_entry=
+		local old_start=
+		local old_end=
+		echo "$existing" | while IFS= read -r old_entry; do
+			[ -z "$old_entry" ] && continue
+			old_start="${old_entry%%,*}"
+			old_end="${old_entry##*,}"
+			if [ "$new_start" -le "$old_end" ] 2>/dev/null && \
+			   [ "$old_start" -le "$new_end" ] 2>/dev/null; then
+				echo "${old_start}-${old_end}"
+				return 0
+			fi
+		done
+	}
+
+	for line in $port_rule_lines; do
+		line_num=$(expr $line_num + 1)
+
+		local dash_count="$(echo "$line" | tr -cd '-' | wc -c)"
+		if [ "$dash_count" -gt 1 ]; then
+			validation_errors="${validation_errors}  Line ${line_num}: '${line}' - invalid format (too many dashes)
+"
+			continue
+		fi
+
+		local start_port="$(echo "$line" | cut -d '-' -f1)"
+		local end_port="$(echo "$line" | cut -d '-' -s -f2)"
+
+		if ! is_port "$start_port"; then
+			validation_errors="${validation_errors}  Line ${line_num}: '${line}' - invalid port number '${start_port}' (must be 1-65535)
+"
+			continue
+		fi
+
+		if [ -n "$end_port" ]; then
+			if ! is_port "$end_port"; then
+				validation_errors="${validation_errors}  Line ${line_num}: '${line}' - invalid end port '${end_port}' (must be 1-65535)
+"
+				continue
+			fi
+			if [ "$start_port" -gt "$end_port" ]; then
+				validation_errors="${validation_errors}  Line ${line_num}: '${line}' - reversed range (start ${start_port} > end ${end_port})
+"
+				continue
+			fi
+		fi
+
+		local effective_end="${end_port:-$start_port}"
+
+		local overlap_with="$(ranges_overlap "$start_port" "$effective_end" "$validated_ranges")"
+		if [ -n "$overlap_with" ]; then
+			local overlap_start="${overlap_with%%-*}"
+			local overlap_end="${overlap_with##*-}"
+			if [ "$overlap_start" = "$overlap_end" ]; then
+				local overlap_display="${overlap_start}"
+			else
+				local overlap_display="${overlap_start}-${overlap_end}"
+			fi
+			if [ "$start_port" = "$effective_end" ] && [ "$overlap_start" = "$overlap_end" ] && \
+			   [ "$start_port" = "$overlap_start" ]; then
+				validation_errors="${validation_errors}  Line ${line_num}: '${line}' - duplicate port (conflicts with existing rule '${overlap_display}')
+"
+			else
+				validation_errors="${validation_errors}  Line ${line_num}: '${line}' - overlaps with existing rule '${overlap_display}'
+"
+			fi
+			continue
+		fi
+
+		validated_ranges="${validated_ranges}${start_port},${effective_end}
+"
+	done
+
+	if [ -n "$validation_errors" ]; then
+		cat >&2 <<-EOF
+		Error: Invalid port rules found in ${port_rules_file}:
+		${validation_errors}
+		Please fix the rules above and try again.
+		No config has been generated or overwritten.
+		EOF
+		exit 1
+	fi
+
+	# --- Phase 2: All rules valid, generate config and iptables rules ---
 	cat >"$HAPROXY_CFG_FILE" <<-EOF
 	# Autogenerate by port rules file
 	# Config will lost after restart haproxy-lkl
@@ -192,14 +295,20 @@ generate_config() {
 	    server srv 10.0.0.1
 	EOF
 
-	local legal_rules=
+	local legal_rules=""
 	local i=0
 
-	add_rule() {
-		local ports="$1"
+	for line in $port_rule_lines; do
+		local start_port="$(echo "$line" | cut -d '-' -f1)"
+		local end_port="$(echo "$line" | cut -d '-' -s -f2)"
+
+		local ports="$line"
+		if [ -z "$end_port" ]; then
+			ports="$start_port"
+		fi
 
 		legal_rules="$(printf "%s\n%s" "${legal_rules}" "${ports}")"
-		i=`expr $i + 1`
+		i=$(expr $i + 1)
 
 		cat >>"$HAPROXY_CFG_FILE" <<-EOF
 		frontend proxy-${i}
@@ -210,31 +319,6 @@ generate_config() {
 		iptables -t nat -A ${LKL_IN_CHAIN_NAME} -p tcp \
 			--dport "$(echo "$ports" | tr '-' ':')" -j DNAT \
 			--to-destination 10.0.0.2 2>/dev/null
-	}
-
-	is_port() {
-		local port=$1
-
-		`expr $port + 1 >/dev/null 2>&1` && \
-		[ "$port" -ge "1" -a "$port" -le "65535" ]
-		return $?
-	}
-
-	local start_port=
-	local end_port=
-	for line in $port_rule_lines; do
-		start_port="$(echo $line | cut -d '-' -f1)"
-		end_port="$(echo $line | cut -d '-' -f2)"
-
-		if [ -n "$start_port" -a -n "$end_port" ]; then
-			if ( is_port "$start_port" && is_port "$end_port" ); then
-				add_rule "$line"
-			fi
-		elif [ -n "$start_port" ]; then
-			if is_port "$start_port"; then
-				add_rule "$start_port"
-			fi
-		fi
 	done
 
 	if [ "$i" = "0" ]; then
@@ -242,7 +326,6 @@ generate_config() {
 		Error: Port rules file format error
 		Please check ${port_rules_file}
 		EOF
-
 		exit 1
 	fi
 

@@ -498,7 +498,13 @@ install_haproxy() {
 		exit 1
 	fi
 
-	echo "$ACCELERATE_PORT" > "${HAPROXY_LKL_DIR}/etc/port-rules"
+	cat > "${HAPROXY_LKL_DIR}/etc/port-rules" <<-EOF
+	# You can config HAproxy-lkl ports in this file.
+	# Eg. 8800 or 8800-8810
+	# It is the port(s) you want accelerate.
+	# One port(port range) per line.
+	${ACCELERATE_PORT}
+	EOF
 }
 
 install_lkl_lib() {
@@ -546,9 +552,12 @@ enable_ip_forward() {
 
 set_config() {
 	is_port() {
-		local port=$1
-		expr $port + 1 >/dev/null 2>&1 && \
-			[ "$port" -ge "1" -a "$port" -le "65535" ]
+		local port="$1"
+		case "$port" in
+			''|*[!0-9]*) return 1 ;;
+		esac
+		[ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null
+		return $?
 	}
 
 	local input=
@@ -558,10 +567,10 @@ set_config() {
 		do
 			read -p "请输入需要加速的端口 [1~65535]: " input
 			echo
-			if [ -n "$input" ] && is_port $input; then
+			if [ -n "$input" ] && is_port "$input"; then
 					ACCELERATE_PORT="$input"
 			else
-				echo "输入有误, 请输入 1~65535 之间的数字!"
+				echo "输入有误, 请输入 1~65535 之间的纯数字!"
 				continue
 			fi
 			break
